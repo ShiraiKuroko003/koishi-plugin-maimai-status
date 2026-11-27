@@ -1,54 +1,38 @@
-
 import { Context, h, Schema } from 'koishi'
 import * as path from 'path'
 import * as fs from 'fs'
 
 export const name = 'maimai-status'
+export const inject = ['http']
 
-interface StatusPageMonitor {
-  id: number
-  name: string
-  type: string
+const statusUrl = 'https://mai.chongxi.us/api/bot'
+const statusTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+})
+
+interface ProbeService {
+  key: string
+  name?: string
+  state: string
+  state_text: string
+  latency: number | null
+  duration_text?: string
 }
 
-interface StatusPageGroup {
-  id: number
-  name: string
-  monitorList: StatusPageMonitor[]
-}
-
-interface StatusPageIncident {
-  id: number
-  style: string
-  title: string
-  content: string
-  pin: boolean
-  active: boolean
-  createdDate: string
-}
-
-interface StatusPageMaintenance {
-  id: number
-  title: string
-  active: boolean
-  interval: number
-}
-
-interface StatusPageResponse {
-  publicGroupList?: StatusPageGroup[]
-  incidents?: StatusPageIncident[]
-  maintenanceList?: StatusPageMaintenance[]
-}
-
-interface HeartbeatInfo {
-  status: number
-  time: string
-  msg: string
-  ping: number
-}
-
-interface HeartbeatResponse {
-  heartbeatList?: Record<string, HeartbeatInfo[]>
+interface BotStatus {
+  verdict: string
+  verdict_text: string
+  services: ProbeService[]
+  timestamp?: string
+  summary?: string
+  broadcast?: { msg: string } | null
 }
 
 export interface Config {
@@ -56,167 +40,54 @@ export interface Config {
 }
 
 export const Config: Schema<Config> = Schema.object({
-  "timeout": Schema.number().default(5000).description("若频繁出现连接超时报错，请适当提高该值，默认值为5000毫秒"),
+  timeout: Schema.number().default(5000).description('若频繁出现连接超时报错，请适当提高该值，默认值为5000毫秒'),
 })
 
-function getStatusIcon(status?: number) {
-  switch (status) {
-    case 1:
-      return '✅'
-    case 0:
-      return '❌'
-    case 2:
-      return '⚠️'
-    case 3:
-      return '🛠️'
-    default:
-      return '❔'
+function getStateIcon(state: string) {
+  switch (state) {
+    case 'ok': return '✅'
+    case 'down': return '❌'
+    case 'degraded': return '⚠️'
+    case 'recovering': return '🔄'
+    case 'maintenance': return '🛠️'
+    default: return '❔'
   }
 }
 
-function getStatusText(status?: number) {
-  switch (status) {
-    case 1:
-      return '正常'
-    case 0:
-      return '离线'
-    case 2:
-      return '异常'
-    case 3:
-      return '维护中'
-    default:
-      return '未知'
-  }
-}
+function buildStatusText(status: BotStatus) {
+  const lines = [`服务器状态：${status.verdict_text}`]
+  if (status.summary) lines.push(status.summary)
+  if (status.broadcast?.msg) lines.push(`公告：${status.broadcast.msg}`)
 
-function formatDateTime(value: string) {
-  const date = new Date(value.endsWith('Z') ? value : `${value.replace(' ', 'T')}Z`)
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(date)
-}
-
-async function fetchStatus(ctx: Context, config: Config) {
-  const [page, heartbeat] = await Promise.all([
-    ctx.http.get(`https://status.awmc.cc/api/status-page/maimai`, { timeout: config.timeout }) as Promise<StatusPageResponse>,
-    ctx.http.get(`https://status.awmc.cc/api/status-page/heartbeat/maimai`, { timeout: config.timeout }) as Promise<HeartbeatResponse>,
-  ])
-
-  return { page, heartbeat }
-}
-
-function buildStatusText(page: StatusPageResponse, heartbeat: HeartbeatResponse) {
-  // const groups = page.publicGroupList ?? []
-  const groups = (page.publicGroupList ?? []).filter((group) => /CMCC/.test(group.name))
-  const incidents = (page.incidents ?? []).filter((incident) => incident.active)
-  const maintenanceList = (page.maintenanceList ?? []).filter((maintenance) => maintenance.active)
-  const heartbeatList = heartbeat.heartbeatList ?? {}
-
-  const lines: string[] = []
-
-  if (incidents.length > 0) {
-    lines.push('公告与故障：')
-    for (const incident of incidents) {
-      lines.push(`- ${incident.title}`)
-    }
-    lines.push('')
+  for (const service of status.services) {
+    const latency = service.latency == null ? '延迟未知' : `${service.latency}ms`
+    const duration = service.duration_text ? `，${service.duration_text}` : ''
+    lines.push(`- ${getStateIcon(service.state)} ${service.name || service.key}（${service.state_text}，${latency}${duration}）`)
   }
 
-  if (maintenanceList.length > 0) {
-    lines.push('计划维护：')
-    for (const maintenance of maintenanceList) {
-      lines.push(`- ${maintenance.title}`)
-    }
-    lines.push('')
-  }
-
-  for (const group of groups) {
-    lines.push(group.name)
-    for (const monitor of group.monitorList) {
-      const latestHeartbeat = heartbeatList[String(monitor.id)]?.[0]
-      const icon = getStatusIcon(latestHeartbeat?.status)
-      const statusText = getStatusText(latestHeartbeat?.status)
-      const ping = latestHeartbeat?.ping ?? '未知'
-      lines.push(`- ${icon} ${monitor.name}（${statusText}，${ping}ms）`)
-    }
-    lines.push('')
-  }
-
-  const latestTime = Object.values(heartbeatList)
-    .flat()
-    .map((item) => item.time)
-    .filter(Boolean)
-    .sort()
-    .at(-1)
-
-  lines.push(`更新时间：${latestTime ? formatDateTime(latestTime) : '未知'}`)
-
-  return lines.join('\n').trim()
-}
-
-function isHealthy(page: StatusPageResponse, heartbeat: HeartbeatResponse) {
-  const groups = page.publicGroupList ?? []
-  const incidents = (page.incidents ?? []).filter((incident) => incident.active)
-  const maintenanceList = (page.maintenanceList ?? []).filter((maintenance) => maintenance.active)
-  const heartbeatList = heartbeat.heartbeatList ?? {}
-
-  const targetGroups = groups.filter((group) =>
-    // /CMCC|CT|CU/.test(group.name)
-       /CMCC/.test(group.name)
-  )
-
-  const lineHealthStatuses = targetGroups.map((group) => {
-    const statuses = group.monitorList.map(
-      (monitor) => heartbeatList[String(monitor.id)]?.[0]?.status
-    )
-
-    return statuses.length > 0 && statuses.every((status) => status === 1)
-  })
-  
-  if (lineHealthStatuses.length === 0) return false
-
-  const allLinesDown = lineHealthStatuses.every((healthy) => !healthy)
-
-  return (
-    incidents.length === 0 &&
-    maintenanceList.length === 0 &&
-    !allLinesDown
-  )
+  const updated = Date.parse(status.timestamp ?? '')
+  lines.push(`更新时间：${Number.isFinite(updated) ? statusTimeFormat.format(updated) : '未知'}`)
+  return lines.join('\n')
 }
 
 export function apply(ctx: Context, config: Config) {
-
-  ctx.command('有网吗')
-    .action(async ({ session }) => {
-      try {
-        const { page, heartbeat } = await fetchStatus(ctx, config)
-        // const groups = page.publicGroupList ?? []
-        const groups = (page.publicGroupList ?? []).filter((group) => /CMCC/.test(group.name))
-        if (groups.length === 0) {
-          return '当前没有获取到任何服务器状态数据，请检查状态页配置或网络喵~'
-        }
-
-        const sendStatus = buildStatusText(page, heartbeat)
-        const img = path.resolve(__dirname, isHealthy(page, heartbeat) ? '../assets/green.png' : '../assets/gray.png')
-
-        if (!session) {
-          return sendStatus
-        }
-          await session.send([
-            h.image(fs.readFileSync(img), 'image/png'),
-            h.text(sendStatus),
-          ])
-        }
-      catch (err) {
-        ctx.logger.error('Error:', err)
-        return '数据获取失败，请查看后台日志喵~'
+  ctx.command('有网吗').action(async ({ session }) => {
+    try {
+      const status = await ctx.http.get<BotStatus | null>(statusUrl, { timeout: config.timeout })
+      if (!status || typeof status.verdict !== 'string' || typeof status.verdict_text !== 'string'
+        || !Array.isArray(status.services) || !status.services.every((service) => service
+          && typeof service.key === 'string' && typeof service.state === 'string'
+          && typeof service.state_text === 'string')) {
+        throw new Error('API返回的数据格式不正确')
       }
-    })
+      const message = buildStatusText(status)
+      if (!session) return message
+
+      const image = path.resolve(__dirname, '..', 'assets', status.verdict === 'normal' ? 'green.png' : 'gray.png')
+      await session.send([h.image(fs.readFileSync(image), 'image/png'), h.text(message)])
+    } catch (err) {
+      ctx.logger(name).error(err)
+      return '数据获取失败，请查看后台日志喵~'
+    }
+  })
 }
