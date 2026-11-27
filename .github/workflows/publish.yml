@@ -24,8 +24,12 @@ jobs:
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
-      - run: yarn install --immutable
-      - run: yarn build
+      - name: Install and build
+        env:
+          NPM_CONFIG_USERCONFIG: /dev/null
+        run: |
+          yarn install
+          yarn build
       - run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
